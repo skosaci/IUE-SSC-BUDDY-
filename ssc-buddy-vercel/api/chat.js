@@ -1,9 +1,11 @@
 
-// SSC Buddy on Vercel: Gemini serverless function.
 const fs = require('fs');
 const path = require('path');
 
+// SSC Buddy - Gemini API connection
+
 const MODEL = 'gemini-2.5-flash';
+
 const ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map(s => s.trim())
@@ -17,47 +19,78 @@ const hits = new Map();
 function limited(ip) {
   const now = Date.now();
   const arr = (hits.get(ip) || []).filter(t => now - t < 60000);
+
   arr.push(now);
   hits.set(ip, arr);
+
   if (hits.size > 5000) hits.clear();
+
   return arr.length > 20;
 }
 
+// Read SSC instructions and information
 function buildSystem() {
+  const base = path.join(process.cwd(), 'ssc-buddy-vercel');
+
   const prompt = fs.readFileSync(
-    path.join(process.cwd(), 'system-prompt.txt'), 'utf8'
+    path.join(base, 'system-prompt.txt'),
+    'utf8'
   );
-  const kb = fs.readFileSync(
-    path.join(process.cwd(), 'knowledge-base.md'), 'utf8'
+
+  const knowledge = fs.readFileSync(
+    path.join(base, 'knowledge-base.md'),
+    'utf8'
   );
-  return prompt.replace('{{KNOWLEDGE_BASE}}', kb);
+
+  return prompt.replace('{{KNOWLEDGE_BASE}}', knowledge);
 }
 
+// Check incoming messages
 function validate(body) {
-  const m = body && body.messages;
-  if (!Array.isArray(m) || !m.length || m.length > MAX_MESSAGES) return null;
+  const messages = body && body.messages;
 
-  const out = [];
-  for (const x of m) {
-    if (!x || (x.role !== 'user' && x.role !== 'assistant') ||
-        typeof x.content !== 'string') return null;
-    if (x.content.length > MAX_CHARS * 3) return null;
-
-    out.push({
-      role: x.role,
-      content: x.role === 'user'
-        ? x.content.slice(0, MAX_CHARS)
-        : x.content
-    });
-  }
-
-  if (out[0].role !== 'user' || out[out.length - 1].role !== 'user') {
+  if (
+    !Array.isArray(messages) ||
+    !messages.length ||
+    messages.length > MAX_MESSAGES
+  ) {
     return null;
   }
 
-  return out;
+  const result = [];
+
+  for (const message of messages) {
+    if (
+      !message ||
+      !['user', 'assistant'].includes(message.role) ||
+      typeof message.content !== 'string'
+    ) {
+      return null;
+    }
+
+    if (message.content.length > MAX_CHARS * 3) {
+      return null;
+    }
+
+    result.push({
+      role: message.role,
+      content: message.role === 'user'
+        ? message.content.slice(0, MAX_CHARS)
+        : message.content
+    });
+  }
+
+  if (
+    result[0].role !== 'user' ||
+    result[result.length - 1].role !== 'user'
+  ) {
+    return null;
+  }
+
+  return result;
 }
 
+// Main serverless function
 module.exports = async (req, res) => {
   const origin = req.headers.origin;
 
@@ -68,12 +101,16 @@ module.exports = async (req, res) => {
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   }
 
-  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'method' });
   }
 
   if (!process.env.GEMINI_API_KEY) {
+    console.error('GEMINI_API_KEY is missing');
     return res.status(500).json({ error: 'server' });
   }
 
@@ -85,15 +122,18 @@ module.exports = async (req, res) => {
   }
 
   const messages = validate(req.body);
+
   if (!messages) {
     return res.status(400).json({ error: 'bad_request' });
   }
 
   try {
-    const contents = messages.map(m => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }]
+    const contents = messages.map(message => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.content }]
     }));
+
+    const systemInstruction = buildSystem();
 
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
@@ -105,7 +145,7 @@ module.exports = async (req, res) => {
         },
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: buildSystem() }]
+            parts: [{ text: systemInstruction }]
           },
           contents,
           generationConfig: {
@@ -116,23 +156,28 @@ module.exports = async (req, res) => {
     );
 
     if (!response.ok) {
-      console.error('Gemini error:', response.status, await response.text());
+      const errorText = await response.text();
+      console.error('Gemini API error:', response.status, errorText);
+
       return res.status(502).json({ error: 'upstream' });
     }
 
     const data = await response.json();
+
     const reply = (data.candidates?.[0]?.content?.parts || [])
       .map(part => part.text || '')
       .join('\n');
 
     if (!reply) {
+      console.error('Gemini returned an empty response');
       return res.status(502).json({ error: 'empty_response' });
     }
 
     return res.status(200).json({ reply });
 
   } catch (error) {
-    console.error('Server error:', error);
+    console.error('SSC Buddy server error:', error);
+
     return res.status(500).json({ error: 'server' });
   }
 };
